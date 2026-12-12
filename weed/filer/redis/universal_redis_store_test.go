@@ -169,6 +169,65 @@ func TestRemoveExpiredLeftoverRemovesTheMemberAGoneValueLeft(t *testing.T) {
 	}
 }
 
+// Recreate the file at a specific point in a listing, without sleeps.
+type recreateDuringListing struct {
+	redis.UniversalClient
+	afterGet, beforeSRem func()
+}
+
+func (c *recreateDuringListing) Get(ctx context.Context, key string) *redis.StringCmd {
+	cmd := c.UniversalClient.Get(ctx, key)
+	if fn := c.afterGet; fn != nil {
+		c.afterGet = nil
+		fn()
+	}
+	return cmd
+}
+
+func (c *recreateDuringListing) SRem(ctx context.Context, key string, members ...interface{}) *redis.IntCmd {
+	if fn := c.beforeSRem; fn != nil {
+		c.beforeSRem = nil
+		fn()
+	}
+	return c.UniversalClient.SRem(ctx, key, members...)
+}
+
+func TestListingExpiryKeepsRecreatedEntry(t *testing.T) {
+	for _, when := range []string{"after GET", "before SREM"} {
+		t.Run(when, func(t *testing.T) {
+			store, dir := newTestStore(t)
+			ctx := context.Background()
+			path := dir.Child("recreated")
+			old := time.Now().Add(-2 * time.Hour)
+			if err := store.InsertEntry(ctx, &filer.Entry{
+				FullPath: path,
+				Attr:     filer.Attr{Crtime: old, Mtime: old, Mode: 0644, TtlSec: 3600},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			client := &recreateDuringListing{UniversalClient: store.Client}
+			store.Client = client
+			recreate := func() { insertTestEntry(t, store, path) }
+			if when == "after GET" {
+				client.afterGet = recreate
+			} else {
+				client.beforeSRem = recreate
+			}
+			listNames(t, store, dir)
+			if client.afterGet != nil || client.beforeSRem != nil {
+				t.Fatal("listing did not reach the expected cleanup step")
+			}
+			if entry, err := store.FindEntry(ctx, path); err != nil || entry.TtlSec != 0 {
+				t.Fatalf("replacement missing or still expiring: %v, %v", entry, err)
+			}
+			if names := listNames(t, store, dir); !slices.Equal(names, []string{"recreated"}) {
+				t.Fatalf("listed %v, want [recreated]", names)
+			}
+		})
+	}
+}
+
 func TestRemoveOrphanedDirectoryListMemberKeepsRecreatedEntry(t *testing.T) {
 	store, dir := newTestStore(t)
 
