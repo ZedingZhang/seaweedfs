@@ -793,8 +793,10 @@ func (vc *versionCollector) processVersionsDirectory(entryPath string, versionsE
 
 	versions, err := vc.getObjectVersionList(normalizedObjectKey, versionsEntry)
 	if err != nil {
-		glog.Warningf("processVersionsDirectory: failed to get versions for %s: %v", normalizedObjectKey, err)
-		return nil // Continue with other entries
+		if isFilerNotFound(err) {
+			return nil // Removed between listing the parent and reading its versions.
+		}
+		return err
 	}
 
 	for _, version := range versions {
@@ -1099,8 +1101,8 @@ func (vc *versionCollector) processDirectory(currentPath, entryPath string, entr
 
 	// Recursively search subdirectory
 	fullPath := path.Join(currentPath, entry.Name)
-	if err := vc.collectVersions(fullPath, entryPath); err != nil {
-		glog.Warningf("Error searching subdirectory %s: %v", entryPath, err)
+	if err := vc.collectVersions(fullPath, entryPath); err != nil && !isFilerNotFound(err) {
+		return err
 	}
 
 	return nil

@@ -9,6 +9,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // versionedDir builds the .versions directory entry of a versioned object whose
@@ -85,6 +87,46 @@ func clientLookup(client filer_pb.SeaweedFilerClient) func(string, string) (*fil
 			return nil, err
 		}
 		return resp.Entry, nil
+	}
+}
+
+// A successful partial page could move the marker past the unreadable key.
+func TestListObjectVersionsNestedListError(t *testing.T) {
+	unavailable := status.Error(codes.Unavailable, "filer unavailable")
+	for _, child := range []*filer_pb.Entry{versionedDir("a", "a1"), newDir("a")} {
+		t.Run(child.Name, func(t *testing.T) {
+			for _, listErr := range []error{unavailable, filer_pb.ErrNotFound} {
+				var versions []interface{}
+				vc := &versionCollector{
+					s3a:              &S3ApiServer{option: &S3ApiServerOption{BucketsPath: "/buckets"}},
+					bucket:           "b",
+					processedObjects: map[string]bool{},
+					seenVersionIds:   map[string]bool{},
+					allVersions:      &versions,
+					list: func(dir, prefix, start string, inclusive bool, limit uint32) ([]*filer_pb.Entry, bool, error) {
+						switch dir {
+						case "/buckets/b":
+							return []*filer_pb.Entry{child, versionedDir("b", "b1")}, true, nil
+						case "/buckets/b/b.versions":
+							return []*filer_pb.Entry{versionFile("b1", false)}, true, nil
+						default:
+							require.Equal(t, "/buckets/b/"+child.Name, dir)
+							return nil, false, listErr
+						}
+					},
+				}
+				err := vc.collectVersions("/buckets/b", "")
+				if listErr == unavailable {
+					require.ErrorIs(t, err, unavailable)
+					require.Empty(t, versions)
+				} else {
+					// The child disappeared after the parent was listed.
+					require.NoError(t, err)
+					require.Len(t, versions, 1)
+					require.Equal(t, "b", versions[0].(*VersionEntry).Key)
+				}
+			}
+		})
 	}
 }
 
